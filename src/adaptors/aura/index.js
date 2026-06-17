@@ -1,146 +1,96 @@
-const { gql, default: request } = require('graphql-request');
 const sdk = require('@defillama/sdk');
+const { ethers } = require('ethers');
+const { CHAIN_CONFIG } = require('./config');
+const { getAuraGlobals } = require('./data/subgraph/globals');
+const { getSymbols } = require('./data/rpc/erc20');
+const { getActivePools } = require('./data/get-active-pools');
+const { getPoolTvls } = require('./data/get-pool-tvls');
+const { getBalancerData } = require('./data/get-balancer-data');
+const { getRewardsData } = require('./data/get-rewards-data');
+const { setupRpcProvider } = require('./utils/setup-rpc');
 const utils = require('../utils');
 
-// new subgraph for new rewarder see https://twitter.com/AuraFinance/status/1602809800475058176
-const AURA_API =
-  'https://graph.aura.finance/subgraphs/name/aura/aura-mainnet-v2';
-const BAL_API =
-  'https://api.thegraph.com/subgraphs/name/balancer-labs/balancer-v2';
-const AURA_TVL_API = 'https://aura-metrics.onrender.com/tvl';
-const SWAP_APR_API = 'https://aura-balancer-apr.onrender.com/aprs';
+async function poolsFunction() {
+  const allPools = [];
+  const auraGlobals = await getAuraGlobals();
+  if (!auraGlobals) {
+    return allPools;
+  }
 
-const AURA_ADDRESS = '0xC0c293ce456fF0ED870ADd98a0828Dd4d2903DBF'.toLowerCase();
-const BAL_ADDRESS = '0xba100000625a3754423978a60c9317c58a424e3D'.toLowerCase();
+  for (const [chainName, chainConfig] of Object.entries(CHAIN_CONFIG)) {
+    try {
+      // Setup custom RPC provider for this chain if config is present
+      setupRpcProvider(chainName, chainConfig);
 
-const SECONDS_PER_YEAR = 60 * 60 * 24 * 365;
+      const sdkChainName = chainConfig.sdkChainName || chainName;
+      const activePools = await getActivePools(sdkChainName, chainConfig);
+      if (activePools.length === 0) continue;
 
-const getAuraMintAmount = (balEarned, auraSupply) => {
-  const auraUnitsMinted =
-    (((500 - (auraSupply - 50000000) / 100000) * 2.5 + 700) / 500) * balEarned;
-  return auraUnitsMinted;
-};
+      const lpTokens = activePools.map((pool) => pool.lptoken);
 
-const balBoolsQuery = gql`
-  query Pools($address_in: [Bytes!] = "") {
-    pools(where: { address_in: $address_in }) {
-      id
-      symbol
-      address
-      tokens {
-        address
-        token {
-          symbol
-        }
-        cashBalance
-        balance
-        decimals
-        symbol
-      }
+      const [symbolsData, tvlsData, balancerData] = await Promise.all([
+        getSymbols(lpTokens, sdkChainName),
+        getPoolTvls(activePools, sdkChainName),
+        getBalancerData(activePools, sdkChainName, chainConfig),
+      ]);
+
+      const rewardsData = await getRewardsData(
+        activePools,
+        chainName,
+        chainConfig,
+        tvlsData,
+        auraGlobals,
+        sdkChainName
+      );
+
+      const chainPools = activePools.map((pool, idx) => {
+        const poolIndex = pool.poolIndex;
+        const poolBalancerData = balancerData[poolIndex] || {
+          apyBase: 0,
+          underlyingTokens: [],
+        };
+
+        // Calculate reward APR and collect reward tokens from Aura subgraph only
+        const { apyReward, rewardTokens } = (
+          rewardsData[poolIndex] || []
+        ).reduce(
+          (acc, reward) => {
+            acc.apyReward += reward.apr;
+            if (reward.apr > 0 && reward.rewardToken) {
+              acc.rewardTokens.push(reward.rewardToken);
+            }
+            return acc;
+          },
+          { apyReward: 0, rewardTokens: [] }
+        );
+
+        return {
+          pool: `${pool.lptoken.toLowerCase()}-aura`,
+          chain: chainConfig.llamaChainName,
+          project: 'aura',
+          symbol: utils.formatSymbol(symbolsData[idx] ?? 'Unknown'),
+          tvlUsd: tvlsData[poolIndex] ?? 0,
+          apyBase: poolBalancerData.apyBase,
+          apyReward,
+          rewardTokens: Array.from(new Set(rewardTokens || [])),
+          underlyingTokens: poolBalancerData.underlyingTokens,
+          poolMeta: null,
+          url: `https://app.aura.finance/#/${chainConfig.chainId}/pool/${poolIndex}`,
+        };
+      });
+
+      allPools.push(...chainPools);
+    } catch (_err) {
+      console.error(`Error processing ${chainName}:`, _err.message);
+      // Skip chain on error
     }
   }
-`;
 
-const auraPoolsQuery = gql`
-  query Pools {
-    pools {
-      id
-      lpToken {
-        name
-        symbol
-        id
-      }
-      rewardData {
-        rewardRate
-        token {
-          name
-          id
-        }
-      }
-      totalSupply
-      totalStaked
-      gauge {
-        balance
-        totalSupply
-        workingSupply
-      }
-    }
-  }
-`;
-
-const main = async () => {
-  const { pricesByAddress: prices } = await utils.getPrices(
-    [AURA_ADDRESS, BAL_ADDRESS],
-    'ethereum'
-  );
-  const { pools: swapAprs } = await utils.getData(SWAP_APR_API);
-  const auraSupply =
-    (
-      await sdk.api.abi.call({
-        target: AURA_ADDRESS,
-        abi: 'erc20:totalSupply',
-        chain: 'ethereum',
-      })
-    ).output / 1e18;
-  const {
-    balancer: { breakdown: auraTvl },
-  } = await utils.getData(AURA_TVL_API);
-  const { pools } = await request(AURA_API, auraPoolsQuery);
-  const { pools: balPools } = await request(BAL_API, balBoolsQuery, {
-    address_in: pools.map(({ lpToken }) => lpToken.id),
-  });
-
-  let res = pools.map((pool) => {
-    const balData = balPools.find(({ address }) => address === pool.lpToken.id);
-    if (!balData) return;
-    const swapApr = swapAprs.find(({ id }) => id === balData.id);
-    if (!swapApr?.poolAprs) return;
-    const tvlUsd = auraTvl[pool.lpToken.id] || 0;
-    const balRewards = pool.rewardData.find(
-      ({ token }) => token.id === BAL_ADDRESS
-    );
-    const auraExtraRewards = pool.rewardData.find(
-      ({ token }) => token.id === AURA_ADDRESS
-    );
-    const balPerYear = (balRewards.rewardRate / 1e18) * SECONDS_PER_YEAR;
-    const apyBal = (balPerYear / tvlUsd) * 100 * prices[BAL_ADDRESS] || 0;
-    const auraPerYear = getAuraMintAmount(balPerYear, auraSupply);
-    const apyAura = (auraPerYear / tvlUsd) * 100 * prices[AURA_ADDRESS] || 0;
-    const auraExtraApy = auraExtraRewards
-      ? (((auraExtraRewards.rewardRate / 1e18) * SECONDS_PER_YEAR) / tvlUsd) *
-        100 *
-        prices[AURA_ADDRESS]
-      : 0;
-
-    return {
-      pool: pool.lpToken.id,
-      project: 'aura',
-      symbol: balData.tokens.map(({ symbol }) => symbol).join('-'),
-      chain: utils.formatChain('ethereum'),
-      tvlUsd,
-      apyBase: Number(swapApr.poolAprs.swap),
-      apyReward: apyBal + apyAura + auraExtraApy,
-      underlyingTokens: balData.tokens.map(({ address }) => address),
-      rewardTokens: [BAL_ADDRESS, AURA_ADDRESS],
-    };
-  });
-
-  res = res
-    .filter(Boolean)
-    .filter((p) => p.pool !== '0xe8cc7e765647625b95f59c15848379d10b9ab4af')
-    .sort((a, b) => a.apyReward - b.apyReward);
-
-  // subgraph returns some pools more than once, removing those dupes here
-  const uniquePools = new Set();
-  return res.filter((p) => {
-    const x = uniquePools.has(p.pool);
-    uniquePools.add(p.pool);
-    return !x;
-  });
-};
+  return allPools;
+}
 
 module.exports = {
   timetravel: false,
-  apy: main,
+  apy: poolsFunction,
   url: 'https://app.aura.finance/',
 };
